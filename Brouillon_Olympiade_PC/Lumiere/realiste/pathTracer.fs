@@ -1,5 +1,17 @@
-﻿
-#version 330
+﻿#version 330
+
+// =====================================================================================
+//  pathTracer_sim.fs  --  eclairage de la scene (sol + lumieres) et du fluide
+//
+//  Ce shader dessine un quad plein ecran. Pour chaque pixel :
+//    1. il lance un rayon camera dans la scene (sol, lumieres ponctuelles, ombres, rebonds diffus)
+//    2. si le fluide est actif et plus proche que la scene, il eclaire le fluide avec les
+//       memes lumieres et le compose par-dessus (sans refraction : le fond est vu en ligne droite)
+//
+//  Tout ce qui est "scene" vient maintenant d'uniforms : plus rien n'est ecrit en dur dans main().
+//  Rendu hors ligne : remettre uSampleIndex a 0 au debut de chaque image de la video, puis
+//  l'incrementer a chaque passe (ping-pong entre deux textures flottantes, ex. GL_RGBA16F).
+// =====================================================================================
 
 out vec4 FragColor;
 
@@ -8,16 +20,48 @@ uniform vec2 uResolution;
 // Constantes
 const float PI = 3.14159265359;
 
-// Camera
+// --------------------------------------------------
+// Uniforms : camera (meme base que flex.cpp : avant / droite / haut)
+// --------------------------------------------------
 uniform vec3 uCameraPosition;
-uniform vec3 uCameraForward;
-uniform vec3 uCameraRight;
-uniform vec3 uCameraUp;
-uniform float uFov;
+uniform vec3 uCameraForward;     // unitaire
+uniform vec3 uCameraRight;       // unitaire
+uniform vec3 uCameraUp;          // unitaire
+uniform float uFov;              // fov vertical, en degres
 
-// index de l'�chantillon actuel pour le rendu progressif
+// Rendu progressif : index de l'echantillon actuel
 uniform int uSampleIndex;
 uniform sampler2D uPreviousFrame;
+
+// --------------------------------------------------
+// Uniforms : scene
+// --------------------------------------------------
+
+// Sol : plan horizontal (normale +y), support circulaire
+uniform vec3  uFloorCenter;      // un point du plan (y = hauteur du sol)
+uniform float uFloorRadius;
+uniform vec3  uFloorAlbedo;
+uniform float uFloorRoughness;
+
+// Lumieres ponctuelles
+#define MAX_LIGHTS 8
+uniform int  uLightCount;
+uniform vec3 uLightPosition[MAX_LIGHTS];
+uniform vec3 uLightIntensity[MAX_LIGHTS];
+
+// --------------------------------------------------
+// Uniforms : fluide (textures produites par les passes profondeur / epaisseur / normales,
+// meme resolution que uResolution)
+// --------------------------------------------------
+uniform bool      uFluidEnabled;     // false : le shader ne rend que la scene
+uniform sampler2D uFluidDepth;       // R32F : profondeur lineaire normalisee [0,1] (near -> far)
+uniform sampler2D uFluidThickness;   // R32F : epaisseur traversee, en unites monde ; 0 hors fluide
+uniform sampler2D uFluidNormal;      // RGBA16F/32F : normale vue encodee dans [0,1], alpha=0 si invalide
+uniform float uNear;                 // plan proche de la camera, en unites monde
+uniform float uFar;                  // plan lointain de la camera, en unites monde
+uniform vec3      uFluidAbsorption;  // absorption de Beer-Lambert par unite monde, par canal (0 = transparent)
+uniform float     uFluidIor;         // indice de refraction (eau : 1.33), sert a Fresnel
+uniform float     uFluidRoughness;   // rugosite de la surface (eau : 0.02 a 0.1)
 
 // --------------------------------------------------
 // Structures
@@ -43,12 +87,6 @@ struct Hit {
     Material material;
 };
 
-struct Sphere {
-    vec3 center;
-    float radius;
-    Material material;
-};
-
 struct Plane {
     vec3 point;
     vec3 normal;
@@ -62,49 +100,28 @@ struct PointLight {
 };
 
 // --------------------------------------------------
-// Ray / Sphere intersection
+// Construction des objets a partir des uniforms
 // --------------------------------------------------
 
-bool intersectSphere(
-    Ray ray,
-    Sphere sphere,
-    out Hit hit
-) {
-    vec3 oc = ray.origin - sphere.center;
+Plane makeFloor() {
+    Plane plane;
+    plane.point = uFloorCenter;
+    plane.normal = vec3(0.0, 1.0, 0.0);
+    plane.radius = uFloorRadius;
 
-    float a = dot(ray.direction, ray.direction);
-    float b = 2.0 * dot(oc, ray.direction);
-    float c = dot(oc, oc) - sphere.radius * sphere.radius;
+    plane.material.albedo = uFloorAlbedo;
+    plane.material.roughness = uFloorRoughness;
+    plane.material.metallic = 0.0;
+    plane.material.ior = 1.5;
 
-    float discriminant = b * b - 4.0 * a * c;
+    return plane;
+}
 
-    if (discriminant < 0.0)
-        return false;
-
-    float sqrtD = sqrt(discriminant);
-
-    float t1 = (-b - sqrtD) / (2.0 * a);
-    float t2 = (-b + sqrtD) / (2.0 * a);
-
-    float t = t1 > 0.001 ? t1 : t2;
-
-    if (t <= 0.001)
-        return false;
-
-    hit.material = sphere.material;
-
-    hit.distance = t;
-    hit.position = ray.origin + t * ray.direction;
-
-    vec3 outwardNormal = normalize(hit.position - sphere.center);
-
-    hit.frontFace = dot(ray.direction, outwardNormal) < 0.0;
-
-    hit.normal = hit.frontFace
-        ? outwardNormal
-        : -outwardNormal;
-
-    return true;
+PointLight getLight(int i) {
+    PointLight light;
+    light.position = uLightPosition[i];
+    light.intensity = uLightIntensity[i];
+    return light;
 }
 
 // --------------------------------------------------
@@ -143,25 +160,10 @@ bool intersectPlane(Ray ray, Plane plane, out Hit hit) {
 // Scene intersection
 // --------------------------------------------------
 
-bool closestHit(Ray ray, Sphere sphere, Plane plane, out Hit closest) {
-    Hit temp;
-    bool found = false;
-
+bool closestHit(Ray ray, Plane plane, out Hit closest) {
     closest.distance = 1e30;
 
-    if (intersectSphere(ray, sphere, temp)) {
-        closest = temp;
-        found = true;
-    }
-
-    if (intersectPlane(ray, plane, temp)) {
-        if (temp.distance < closest.distance) {
-            closest = temp;
-            found = true;
-        }
-    }
-
-    return found;
+    return intersectPlane(ray, plane, closest);
 }
 
 // --------------------------------------------------
@@ -293,16 +295,10 @@ vec3 calculateSpecular(
 
 bool isOccluded(
     Ray ray,
-    Sphere sphere,
     Plane plane,
     float maxDistance
 ) {
     Hit hit;
-
-    if (intersectSphere(ray, sphere, hit)) {
-        if (hit.distance < maxDistance)
-            return true;
-    }
 
     if (intersectPlane(ray, plane, hit)) {
         if (hit.distance < maxDistance)
@@ -316,11 +312,11 @@ bool isOccluded(
 // Direct lighting
 // --------------------------------------------------
 
+// Contribution d'une seule lumiere ponctuelle
 vec3 calculateDirectLighting(
     Hit hit,
     Ray cameraRay,
     PointLight light,
-    Sphere sphere,
     Plane plane
 ) {
     vec3 N = hit.normal;
@@ -345,7 +341,6 @@ vec3 calculateDirectLighting(
 
     if (isOccluded(
         shadowRay,
-        sphere,
         plane,
         distanceToLight - 0.002
     )) {
@@ -378,11 +373,27 @@ vec3 calculateDirectLighting(
     return BRDF * irradiance * NdotL;
 }
 
+// Somme sur toutes les lumieres actives
+vec3 calculateAllLights(
+    Hit hit,
+    Ray cameraRay,
+    Plane plane
+) {
+    vec3 total = vec3(0.0);
+    int count = min(uLightCount, MAX_LIGHTS);
+
+    for (int i = 0; i < count; i++) {
+        total += calculateDirectLighting(hit, cameraRay, getLight(i), plane);
+    }
+
+    return total;
+}
+
 // --------------------------------------------------
 // fonctions du path tracer
 // --------------------------------------------------
 
-// Generateur de nombres al�atoires
+// Generateur de nombres aleatoires
 
 uint randomState;
 
@@ -411,7 +422,7 @@ vec3 randomVec3() {
 }
 
 
-// echantillonnage d'une direction al�atoire dans l'h�misph�re autour de la normale
+// echantillonnage d'une direction aleatoire dans l'hemisphere autour de la normale
 vec3 randomCosineDirection() {
     float r1 = randomFloat();
     float r2 = randomFloat();
@@ -454,10 +465,7 @@ vec3 sampleDiffuseDirection(vec3 normal) {
 
 vec3 tracePath(
     Ray ray,
-    Sphere sphere,
-    Plane plane,
-    PointLight light,
-    PointLight light2
+    Plane plane
 ) {
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
@@ -467,15 +475,12 @@ vec3 tracePath(
         Hit hit;
 
         // Find closest intersection
-        if (!closestHit(ray, sphere, plane, hit)) {
+        if (!closestHit(ray, plane, hit)) {
             break;
         }
 
         // Direct lighting at current intersection
-        radiance += throughput * (
-            calculateDirectLighting(hit, ray, light,  sphere, plane) +
-            calculateDirectLighting(hit, ray, light2, sphere, plane)
-        );
+        radiance += throughput * calculateAllLights(hit, ray, plane);
 
         // Diffuse path sampling
         vec3 V = normalize(-ray.direction);
@@ -527,14 +532,85 @@ vec3 tracePath(
 }
 
 // --------------------------------------------------
-// Main
+// Fluide : eclairage de la surface + composition avec le fond
 // --------------------------------------------------
 
+// Pas de refraction : le fond (background) est vu en ligne droite a travers le fluide,
+// attenue par la loi de Beer-Lambert selon l'epaisseur traversee.
+// Les lumieres ne donnent que des reflets speculaires sur la surface (le fluide n'a pas d'albedo).
+// Le fluide ne projette pas d'ombre et ne recoit pas d'ombre (limite connue).
+vec3 shadeFluid(
+    Ray ray,
+    float fluidDistance,
+    vec3 normal,
+    float thickness,
+    vec3 background
+) {
+    Material water;
+    water.albedo = vec3(0.0);
+    water.roughness = uFluidRoughness;
+    water.metallic = 0.0;
+    water.ior = uFluidIor;
+
+    vec3 position = ray.origin + ray.direction * fluidDistance;
+    vec3 V = -ray.direction;
+
+    // La normale reconstruite peut regarder dans le mauvais sens sur les bords
+    vec3 N = normalize(normal);
+    if (dot(N, V) < 0.0)
+        N = -N;
+
+    // Part de lumiere reflechie (Fresnel) et part transmise vers le fond
+    vec3 F = fresnelSchlick(max(dot(N, V), 0.0), calculateF0(water));
+    vec3 transmittance = exp(-uFluidAbsorption * thickness);
+
+    vec3 color = (1.0 - F) * background * transmittance;
+
+    // Reflets des lumieres sur la surface
+    int count = min(uLightCount, MAX_LIGHTS);
+
+    for (int i = 0; i < count; i++) {
+        PointLight light = getLight(i);
+
+        vec3 toLight = light.position - position;
+        float distanceSquared = dot(toLight, toLight);
+        vec3 L = toLight * inversesqrt(distanceSquared);
+
+        float NdotL = max(dot(N, L), 0.0);
+
+        if (NdotL <= 0.0)
+            continue;
+
+        color += calculateSpecular(water, N, V, L)
+               * (light.intensity / distanceSquared)
+               * NdotL;
+    }
+
+    return color;
+}
+
+// --------------------------------------------------
+// Conversion de la normale Phase 3 vers l'espace monde
+// La Phase 3 encode N_vue dans [0,1] : RGB = N_vue * 0.5 + 0.5.
+// En espace vue OpenGL, +Z pointe vers la camera ; uCameraForward pointe
+// depuis la camera vers la scene, d'ou le signe moins sur la composante Z.
+// --------------------------------------------------
+vec3 fluidNormalViewToWorld(vec3 encodedNormal) {
+    vec3 Nview = normalize(encodedNormal * 2.0 - 1.0);
+    return normalize(
+        uCameraRight   * Nview.x +
+        uCameraUp      * Nview.y -
+        uCameraForward * Nview.z
+    );
+}
+
+// --------------------------------------------------
+// Main
+// --------------------------------------------------
 
 void main() {
 
     randomState = uint(gl_FragCoord.x) * 1973u + uint(gl_FragCoord.y) * 9277u + uint(uSampleIndex) * 26699u + 1u;
-
 
     // Pixel jitter
     vec2 jitter = vec2(
@@ -546,43 +622,44 @@ void main() {
 
     Ray ray = generateRay(uv);
 
-    // Sphere
-    Sphere sphere;
-    sphere.center = vec3(0.0, 2.0, 0.0);   // posee sur le support (y = 0)
-    sphere.radius = 2.0;
+    Plane plane = makeFloor();
 
-    sphere.material.albedo = vec3(0.45, 0.28, 0.14); // liege naturel, mat
-    sphere.material.roughness = 0.9;               // reflet faible et etale
-    sphere.material.metallic = 0.0;
-    sphere.material.ior = 1.46;
+    // Path tracing de la scene (sol + lumieres)
+    vec3 color = tracePath(ray, plane);
 
-    // Plane
-    Plane plane;
-    plane.point = vec3(0.0, 0.0, 0.0);
-    plane.normal = vec3(0.0, 1.0, 0.0);
-    plane.radius = 25.0;
+    // Fluide : lu au centre du pixel (pas de jitter), donc ses bords ne sont pas anti-crenelees.
+    // Pour les adoucir : rendre les textures du fluide a une resolution plus grande et les reduire.
+    if (uFluidEnabled) {
+        ivec2 pixel = ivec2(gl_FragCoord.xy);
 
-    plane.material.albedo = vec3(0.7);
-    plane.material.roughness = 0.9;
-    plane.material.metallic = 0.0;
-    plane.material.ior = 1.5;
+        // La profondeur Phase 2 est normalisee lineairement entre near et far.
+        float depth01 = texelFetch(uFluidDepth, pixel, 0).r;
+        float thickness = texelFetch(uFluidThickness, pixel, 0).r;
+        vec4 encodedNormal = texelFetch(uFluidNormal, pixel, 0);
 
-    // Light
-    PointLight light;
-    light.position = vec3(0.0, 6.0, 4.0);        // axe Z, a 2 cm de la surface
-    light.intensity = vec3(40.0);                 // proche : forte sur la balle
+        // La couche d'epaisseur vaut 0 hors fluide ; alpha=0 signale une
+        // normale invalide a la sortie de la Phase 3.
+        bool hasFluid = (thickness > 0.00001) && (encodedNormal.a > 0.5);
 
-    PointLight light2;
-    light2.position = vec3(22.0, 2.0, 0.0);      // axe X, a 20 cm de la surface
-    light2.intensity = vec3(1600.0);               // lointaine : eclairement plus doux
-    // Path tracing
-    vec3 color = tracePath(
-        ray,
-        sphere,
-        plane,
-        light,
-        light2
-    );
+        if (hasFluid) {
+            float viewDepth = mix(uNear, uFar, clamp(depth01, 0.0, 1.0));
+
+            // Profondeur sur l'axe camera -> distance parcourue sur le rayon.
+            float rayForwardCos = dot(ray.direction, normalize(uCameraForward));
+            if (rayForwardCos > 0.0001) {
+                float fluidDistance = viewDepth / rayForwardCos;
+
+                // Le fluide est-il devant la scene ?
+                Hit sceneHit;
+                float sceneDistance = closestHit(ray, plane, sceneHit) ? sceneHit.distance : 1e30;
+
+                if (fluidDistance < sceneDistance) {
+                    vec3 normalWorld = fluidNormalViewToWorld(encodedNormal.xyz);
+                    color = shadeFluid(ray, fluidDistance, normalWorld, thickness, color);
+                }
+            }
+        }
+    }
 
     // Progressive accumulation
     if (uSampleIndex > 0) {
@@ -599,5 +676,4 @@ void main() {
     // Keep the accumulated result linear.
     // The accumulation target must be a floating-point texture (e.g. GL_RGBA16F).
     FragColor = vec4(color, 1.0);
-    return;
 }

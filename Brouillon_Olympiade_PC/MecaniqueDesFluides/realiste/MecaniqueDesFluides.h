@@ -13,7 +13,14 @@ extern std::vector<Vec3> positions;  // positions de toutes les particules (m), 
 extern std::vector<Vec3> velocites;  // vitesses de toutes les particules (m/s)
 extern std::vector<float> densites;  // densites de toutes les particules (kg/m^3)
 extern std::vector<float> proprietesParticules;  // proprietes de toutes les particules (N/m^2)
+extern std::vector<int> nbVoisinsComplets; // nombre total de voisins, indexe comme positions[]
 extern float viscosite;
+
+// Metriques trapped-air calculees pendant la boucle SPH de pression.
+extern std::vector<float> whiteAirVelocityDifference;
+extern std::vector<float> whiteAirKineticEnergy;
+extern std::vector<Vec3> whiteAirPredictedPositions;
+extern float coefficientTensionSurface; // coefficient du modele de tension de surface SPH
 
 void preparerNoyaux();
 

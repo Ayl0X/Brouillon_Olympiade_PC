@@ -36,18 +36,29 @@ std::vector<float> proprietesParticules;
 std::vector<float> densites;
 
 float viscosite = 0.1f; // coefficient de viscosite dynamique (mu)
+float coefficientTensionSurface = 0.05f; // coefficient modere du modele Akinci et al. 2013
 std::vector<Vec3> accelerations; // buffer d'accelerations
 
 std::vector<Vec3> positionsPredites;
 
 static float kSpiky = 0, kSpikyDeriv = 0, kVisc = 0;
+static float kCohesion = 0.0f, kCohesionOffset = 0.0f;
+static std::vector<Vec3> normalesTensionTrie;
 
 // --- Tampons de travail en espace "trie" : l'indice k est la position de la particule dans l'ordre des
 //     cellules de la grille (voisins contigus en memoire). sortedIdx[k] donne l'indice d'origine.
 //     Les tableaux positions / velocites / densites... gardent l'ordre d'origine (indices stables). ---
 static std::vector<float> rhoTrie, invRhoTrie, pressionTrie;
 static std::vector<Vec3>  velTrie;
-static std::vector<float> tamponThreads;   // nbThreads * 3 * n : accumulation par thread (chaque paire calculee 1 fois)
+static std::vector<float> tamponThreads;   // nbThreads * 3 * n : acceleration SPH
+static std::vector<float> tamponWhiteAirThreads; // nbThreads * n : trapped-air metric, accumulation par paire
+
+// Metriques reproduites du kernel CalculatePressureForce de FluidSim.compute.
+// Les indices sont dans l'ordre original des particules.
+std::vector<float> whiteAirVelocityDifference;
+std::vector<float> whiteAirKineticEnergy;
+std::vector<Vec3> whiteAirPredictedPositions;
+
 static void calculerAccelerations();
 
 void preparerNoyaux() {            // à rappeler si rayonDeLissage change
@@ -56,6 +67,9 @@ void preparerNoyaux() {            // à rappeler si rayonDeLissage change
 	kSpiky = 15.0f / (2.0f * pi * h5);
 	kSpikyDeriv = 15.0f / (pi * h5);
 	kVisc = 45.0f / (pi * h5 * h);
+	// Noyau de cohesion compact d'Akinci et al. (2013), pre-calcul pour chaque rayon h.
+	kCohesion = 32.0f / (pi * h5 * h * h * h); // 32 / (pi * h^9)
+	kCohesionOffset = (h * h * h * h * h * h) / 64.0f;
 }
 
 inline float noyauDeLissage(float d) {
@@ -67,6 +81,19 @@ inline float deriveNoyauDeLissage(float d) {
 	return x > 0 ? -kSpikyDeriv * x : 0.0f;
 }
 
+// Noyau de cohesion repulsif a courte distance et attractif autour de h/2.
+// Il evite que les particules de surface se regroupent en amas numeriquement instables.
+inline float noyauCohesion(float d) {
+	const float h = rayonDeLissage;
+	if (!(d > 1.0e-6f) || d >= h) return 0.0f;
+	const float x = h - d;
+	const float d3 = d * d * d;
+	const float x3 = x * x * x;
+	float forme = x3 * d3;
+	if (2.0f * d <= h) forme = 2.0f * forme - kCohesionOffset;
+	return kCohesion * forme;
+}
+
 void pasDeSimulation(float deltaT) {
 	const int n = (int)positions.size();
 	if (n == 0) return;
@@ -74,9 +101,9 @@ void pasDeSimulation(float deltaT) {
 	positionsPredites.resize(n);
 	accelerations.resize(n);
 
-	// Facteur de prédiction (anciennement 1/120 en dur). Garde 1/120 pour
-	// retrouver exactement ton comportement actuel, ou remplace par deltaT.
-	const float dtPrediction = 1.0f / 120.0f;
+	// La grille et les voisins doivent être calculés sur la même avance temporelle
+	// que celle utilisée par l’intégration du fluide.
+	const float dtPrediction = deltaT;
 
 	// 1) Gravité + positions prédites
 #pragma omp parallel for
@@ -108,6 +135,17 @@ void pasDeSimulation(float deltaT) {
 		velocites[i].x += accelerations[i].x * deltaT;
 		velocites[i].y += accelerations[i].y * deltaT;
 		velocites[i].z += accelerations[i].z * deltaT;
+
+		// Port direct de FluidSim.compute : freinage des particules peu entourees.
+		// Le kernel Unity compte les voisins dans le rayon de lissage (sans la particule elle-meme),
+		// comme nbVoisinsComplets[i]. Les particules avec moins de 8 voisins subissent une trainee
+		// lineaire de 0.75 s^-1 apres les forces de pression/viscosite.
+		if ((size_t)i < nbVoisinsComplets.size() && nbVoisinsComplets[(size_t)i] < 8) {
+			const float attenuation = std::max(0.0f, 1.0f - 0.75f * deltaT);
+			velocites[i].x *= attenuation;
+			velocites[i].y *= attenuation;
+			velocites[i].z *= attenuation;
+		}
 
 		positions[i].x += velocites[i].x * deltaT;
 		positions[i].y += velocites[i].y * deltaT;
@@ -220,7 +258,8 @@ struct Entree {
 constexpr int MAX_VOISINS = 192;
 std::vector<int>   voisins;      // n * MAX_VOISINS
 std::vector<float> distVoisins;  // idem
-std::vector<int>   nbVoisins;    // n
+std::vector<int>   nbVoisins;    // demi-liste, indexée dans l’ordre trié (calcul SPH)
+std::vector<int>   nbVoisinsComplets; // nombre total de voisins, indexé dans l’ordre original
 std::vector<float> pressions;    // n
 
 // construireVoisins(), UpdateDensites() et calculAcceleration() : voir la version optimisee en fin de fichier.
@@ -403,6 +442,7 @@ void construireVoisins() {
 	voisins.resize((size_t)n * MAX_VOISINS);
 	distVoisins.resize((size_t)n * MAX_VOISINS);
 	nbVoisins.resize(n);
+	nbVoisinsComplets.assign(n, 0);
 	if (n == 0 || (int)sortedIdx.size() != n) return;
 
 	const float r2 = rayonDeLissage * rayonDeLissage;
@@ -418,25 +458,33 @@ void construireVoisins() {
 		const int y0 = std::max(cy - 1, 0), y1 = std::min(cy + 1, gNy - 1);
 		const int z0 = std::max(cz - 1, 0), z1 = std::min(cz + 1, gNz - 1);
 
+		int total = 0;
 		for (int z = z0; z <= z1; z++) {
 			for (int y = y0; y <= y1; y++) {
 				const int ligne = gNx * (y + gNy * z);
-				const int debut = std::max(cellStart[ligne + x0], a + 1);   // seulement k > a
+				const int debut = cellStart[ligne + x0];
 				const int fin = cellStart[ligne + x1 + 1];
 				for (int k = debut; k < fin; k++) {
+					if (k == a) continue;
 					const float dx = sortedPos[k].x - point.x;
 					const float dy = sortedPos[k].y - point.y;
 					const float dz = sortedPos[k].z - point.z;
 					const float d2 = dx * dx + dy * dy + dz * dz;
-					if (d2 <= r2 && c < MAX_VOISINS) {
+					if (d2 > r2) continue;
+					++total;
+					// La demi-liste SPH reste inchangée : chaque paire n'est stockée qu'une fois.
+					if (k > a && c < MAX_VOISINS) {
 						voisins[base + c] = k;
 						distVoisins[base + c] = std::sqrt(d2);
-						c++;
+						++c;
 					}
 				}
 			}
 		}
 		nbVoisins[a] = c;
+		// Contrairement à nbVoisins[a], ce compteur est complet et indexé par
+		// l'indice original de la particule, comme positions[i] et velocites[i].
+		nbVoisinsComplets[sortedIdx[a]] = total;
 	}
 }
 
@@ -498,16 +546,73 @@ static void calculerAccelerations() {
 
 	const size_t pas = (size_t)3 * n;
 	tamponThreads.resize((size_t)nbThreadsMax() * pas);
+	tamponWhiteAirThreads.resize((size_t)nbThreadsMax() * (size_t)n);
+	whiteAirVelocityDifference.assign((size_t)n, 0.0f);
+	whiteAirKineticEnergy.assign((size_t)n, 0.0f);
+	whiteAirPredictedPositions.resize((size_t)n);
 	const float h = rayonDeLissage;
+
+	// Normales de surface SPH : n_i = h * sum_j (m/rho_j) grad W_ij.
+	// Le calcul par paires et les signes opposes conservent la symetrie i/j.
+	if (coefficientTensionSurface > 0.0f) {
+		normalesTensionTrie.assign(n, Vec3{0.0f, 0.0f, 0.0f});
+#pragma omp parallel
+		{
+			const int nta = nbThreadsActifs();
+			float* local = tamponThreads.data() + (size_t)numeroThread() * pas;
+			std::fill(local, local + pas, 0.0f);
+#pragma omp for schedule(static)
+			for (int a = 0; a < n; a++) {
+				const size_t base = (size_t)a * MAX_VOISINS;
+				const Vec3 pa = sortedPos[a];
+				for (int q = 0; q < nbVoisins[a]; q++) {
+					const int k = voisins[base + q];
+					const float d = distVoisins[base + q];
+					if (d < 1.0e-6f) continue;
+					const float facteur = h * masse * deriveNoyauDeLissage(d) / d;
+					const float volumeA = invRhoTrie[a];
+					const float volumeK = invRhoTrie[k];
+					const float gx = (pa.x - sortedPos[k].x) * facteur;
+					const float gy = (pa.y - sortedPos[k].y) * facteur;
+					const float gz = (pa.z - sortedPos[k].z) * facteur;
+					local[3 * (size_t)a + 0] += gx * volumeK;
+					local[3 * (size_t)a + 1] += gy * volumeK;
+					local[3 * (size_t)a + 2] += gz * volumeK;
+					local[3 * (size_t)k + 0] -= gx * volumeA;
+					local[3 * (size_t)k + 1] -= gy * volumeA;
+					local[3 * (size_t)k + 2] -= gz * volumeA;
+				}
+			}
+#pragma omp for schedule(static)
+			for (int a = 0; a < n; a++) {
+				float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+				for (int t = 0; t < nta; t++) {
+					const float* l = tamponThreads.data() + (size_t)t * pas + 3 * (size_t)a;
+					nx += l[0]; ny += l[1]; nz += l[2];
+				}
+				normalesTensionTrie[a] = Vec3{nx, ny, nz};
+			}
+		}
+	} else {
+		normalesTensionTrie.clear();
+	}
 
 #pragma omp parallel
 	{
 		const int nta = nbThreadsActifs();
 		float* local = tamponThreads.data() + (size_t)numeroThread() * pas;
+		float* localWhiteAir = tamponWhiteAirThreads.data() + (size_t)numeroThread() * (size_t)n;
 		std::fill(local, local + pas, 0.0f);
+		std::fill(localWhiteAir, localWhiteAir + n, 0.0f);
 
 #pragma omp for schedule(static)
-		for (int a = 0; a < n; a++) velTrie[a] = velocites[sortedIdx[a]];   // vitesses dans l'ordre trie
+		for (int a = 0; a < n; a++) {
+			velTrie[a] = velocites[sortedIdx[a]];   // vitesse apres gravite, avant pression
+			const int original = sortedIdx[a];
+			const Vec3& v = velTrie[a];
+			whiteAirKineticEnergy[(size_t)original] = v.x * v.x + v.y * v.y + v.z * v.z;
+			whiteAirPredictedPositions[(size_t)original] = sortedPos[a];
+		}
 
 #pragma omp for schedule(static)
 		for (int a = 0; a < n; a++) {
@@ -537,6 +642,49 @@ static void calculerAccelerations() {
 				local[3 * (size_t)k + 0] -= tx * invRa;
 				local[3 * (size_t)k + 1] -= ty * invRa;
 				local[3 * (size_t)k + 2] -= tz * invRa;
+
+				// Port direct du calcul trapped-air du kernel CalculatePressureForce.
+				// relativeVelocity = v_i - v_j ; convergeWeight = 1 - dot(relDir, -dir).
+				// La contribution est identique pour les deux extremites de la paire.
+				const float rvx = va.x - velTrie[k].x;
+				const float rvy = va.y - velTrie[k].y;
+				const float rvz = va.z - velTrie[k].z;
+				const float relativeSpeed = std::sqrt(rvx * rvx + rvy * rvy + rvz * rvz);
+				if (relativeSpeed > 1.0e-6f) {
+					const float dirX = (sortedPos[k].x - pa.x) * invD;
+					const float dirY = (sortedPos[k].y - pa.y) * invD;
+					const float dirZ = (sortedPos[k].z - pa.z) * invD;
+					const float convergeWeight = 1.0f - ((rvx / relativeSpeed) * -dirX
+						+ (rvy / relativeSpeed) * -dirY + (rvz / relativeSpeed) * -dirZ);
+					const float influence = 1.0f - std::min(1.0f, d / h);
+					const float contribution = relativeSpeed * convergeWeight * influence;
+					localWhiteAir[a] += contribution;
+					localWhiteAir[k] += contribution;
+				}
+
+				// Tension de surface symetrique d'Akinci et al. (2013) : cohesion +
+				// minimisation de courbure, appliquees par paires pour conserver l'impulsion.
+				if (coefficientTensionSurface > 0.0f) {
+					const float cohesion = noyauCohesion(d);
+					const float rhoA = rhoTrie[a], rhoK = rhoTrie[k];
+					const float facteurK = (rhoA + rhoK) > 1.0e-6f
+						? (2.0f * densiteCible / (rhoA + rhoK)) : 0.0f;
+					const float gamma = coefficientTensionSurface * facteurK;
+					const float dx = (pa.x - sortedPos[k].x) * invD;
+					const float dy = (pa.y - sortedPos[k].y) * invD;
+					const float dz = (pa.z - sortedPos[k].z) * invD;
+					const Vec3& na = normalesTensionTrie[a];
+					const Vec3& nk = normalesTensionTrie[k];
+					const float ax = -gamma * (masse * cohesion * dx + (na.x - nk.x));
+					const float ay = -gamma * (masse * cohesion * dy + (na.y - nk.y));
+					const float az = -gamma * (masse * cohesion * dz + (na.z - nk.z));
+					// tamponThreads est reduit par invRho au dernier passage : on
+					// multiplie ici par rho pour ajouter directement une acceleration.
+					fx += ax * rhoA; fy += ay * rhoA; fz += az * rhoA;
+					local[3 * (size_t)k + 0] -= ax * rhoK;
+					local[3 * (size_t)k + 1] -= ay * rhoK;
+					local[3 * (size_t)k + 2] -= az * rhoK;
+				}
 			}
 			local[3 * (size_t)a + 0] += fx;
 			local[3 * (size_t)a + 1] += fy;
@@ -550,8 +698,13 @@ static void calculerAccelerations() {
 				const float* l = tamponThreads.data() + (size_t)t * pas + 3 * (size_t)a;
 				fx += l[0]; fy += l[1]; fz += l[2];
 			}
+			const int original = sortedIdx[a];
 			const float invR = invRhoTrie[a];   // 0 si densite quasi nulle (comme avant : acceleration nulle)
-			accelerations[sortedIdx[a]] = Vec3{ fx * invR, fy * invR, fz * invR };
+			accelerations[original] = Vec3{ fx * invR, fy * invR, fz * invR };
+			float trappedAir = 0.0f;
+			for (int t = 0; t < nta; t++)
+				trappedAir += tamponWhiteAirThreads[(size_t)t * (size_t)n + (size_t)a];
+			whiteAirVelocityDifference[(size_t)original] = trappedAir;
 		}
 	}
 }
